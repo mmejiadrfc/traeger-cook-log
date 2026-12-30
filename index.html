@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Traeger Timberline Cook Log</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <meta name="theme-color" content="#c85a17" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    :root { --bg:#141413; --card:#1f1f1d; --text:#f3f1ed; --muted:#a6a29a; --accent:#e06d24; --line:#2e2e2a; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:var(--bg); color:var(--text); padding:16px; }
+    header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; max-width:1100px; margin:0 auto 16px; }
+    h1 { font-size:1.35rem; margin:0; }
+    .container { max-width:1100px; margin:0 auto; display:grid; gap:16px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
+    .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+    select, input, textarea, button { background:#2a2a27; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:0.95rem; }
+    button { background:var(--accent); border:none; cursor:pointer; font-weight:600; }
+    button.secondary { background:#33332f; }
+    .stats { display:grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap:10px; }
+    .stat { background:#181816; border:1px solid var(--line); border-radius:10px; padding:12px; }
+    .stat .label { color:var(--muted); font-size:0.8rem; }
+    .stat .val { font-size:1.25rem; font-weight:700; margin-top:4px; }
+    .meta-grid { display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:10px; margin-bottom:10px; }
+    .meta-grid label { display:flex; flex-direction:column; gap:4px; font-size:0.85rem; color:var(--muted); }
+    table { width:100%; border-collapse:collapse; font-size:0.85rem; }
+    th, td { border-bottom:1px solid var(--line); padding:8px; text-align:left; }
+    .muted { color:var(--muted); font-size:0.85rem; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Traeger Timberline Cook Log</h1>
+    <div class="row">
+      <select id="logSelect"></select>
+      <button onclick="loadSelectedLog()">Refresh</button>
+      <label class="muted" style="cursor:pointer;">
+        <input type="file" id="csvUpload" accept=".csv" style="display:none;" onchange="handleUpload(event)" />
+        <span style="padding:8px 10px;background:#33332f;border-radius:8px;color:#fff;font-weight:600;">Import CSV</span>
+      </label>
+    </div>
+  </header>
+
+  <div class="container">
+    <div class="stats" id="stats"></div>
+
+    <div class="card">
+      <h3 style="margin-top:0;">Temperature & Probe Timeline</h3>
+      <canvas id="tempChart" height="110"></canvas>
+    </div>
+
+    <div class="card">
+      <h3 style="margin-top:0;">Cook Details (Saved Locally on This Device)</h3>
+      <div class="meta-grid">
+        <label>Meat / Cut <input id="mMeat" placeholder="e.g., Beef Brisket Point" /></label>
+        <label>Weight (lbs) <input id="mWeight" placeholder="e.g., 4.68" /></label>
+        <label>Pellets / Wood <input id="mWood" placeholder="e.g., Hickory / Oak" /></label>
+        <label>Wrap Method & Time <input id="mWrap" placeholder="e.g., Foil @ 168°F" /></label>
+        <label>Rest Duration <input id="mRest" placeholder="e.g., 2 hrs in cooler" /></label>
+      </div>
+      <label style="display:flex;flex-direction:column;gap:4px;font-size:0.85rem;color:var(--muted);">
+        Rub, Binder & Post-Cook Notes
+        <textarea id="mNotes" rows="3" placeholder="Probe tenderness, bark notes, tweaks for next time..."></textarea>
+      </label>
+      <div class="row" style="margin-top:10px;">
+        <button onclick="saveMeta()">Save Notes</button>
+        <span id="saveStatus" class="muted"></span>
+      </div>
+    </div>
+
+    <div class="card" style="overflow-x:auto;">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+        <h3 style="margin:0;">Raw Telemetry Data (Untouched)</h3>
+        <button class="secondary" onclick="exportRawCSV()">Download CSV</button>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Time</th><th>Grill °F</th><th>Set °F</th><th>Probe °F</th><th>Pellet %</th><th>Ambient °F</th><th>Wind mph</th></tr>
+        </thead>
+        <tbody id="rawBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+<script>
+let chart = null;
+let currentDate = "";
+let currentRows = [];
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("./sw.js").catch(() => {});
+}
+
+function parseCSV(text) {
+  const lines = text.trim().split(/\r?\n/);
+  if (lines.length < 2) return [];
+  const headers = lines[0].split(",");
+  return lines.slice(1).map(line => {
+    const vals = line.match(/(".*?"|[^",\s]+)(?=\s*,|\s*$)/g) || line.split(",");
+    const obj = {};
+    headers.forEach((h, i) => { obj[h.trim()] = (vals[i] || "").replace(/^"|"$/g, ""); });
+    return obj;
+  });
+}
+
+async function init() {
+  const sel = document.getElementById("logSelect");
+  sel.innerHTML = "";
+  let dates = [];
+  try {
+    const res = await fetch("./logs/index.json", { cache: "no-store" });
+    if (res.ok) dates = await res.json();
+  } catch {}
+  if (!dates.length) {
+    dates = Object.keys(localStorage).filter(k => k.startsWith("csv:")).map(k => k.slice(4)).sort().reverse();
+  }
+  if (!dates.length) {
+    const opt = document.createElement("option");
+    opt.value = "demo";
+    opt.textContent = "No logs yet (run Action or Import CSV)";
+    sel.appendChild(opt);
+    return;
+  }
+  dates.forEach(d => {
+    const opt = document.createElement("option");
+    opt.value = d;
+    opt.textContent = d;
+    sel.appendChild(opt);
+  });
+  sel.onchange = loadSelectedLog;
+  loadSelectedLog();
+}
+
+async function loadSelectedLog() {
+  const date = document.getElementById("logSelect").value;
+  if (!date || date === "demo") return;
+  currentDate = date;
+  let text = "";
+  try {
+    const res = await fetch(`./logs/${date}.csv`, { cache: "no-store" });
+    if (res.ok) {
+      text = await res.text();
+      localStorage.setItem("csv:" + date, text);
+    }
+  } catch {}
+  if (!text) text = localStorage.getItem("csv:" + date) || "";
+  if (text) renderData(parseCSV(text));
+  loadMeta();
+}
+
+function handleUpload(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const name = file.name.replace(/\.csv$/i, "");
+    currentDate = name;
+    localStorage.setItem("csv:" + name, reader.result);
+    renderData(parseCSV(reader.result));
+    loadMeta();
+  };
+  reader.readAsText(file);
+}
+
+function renderData(rows) {
+  currentRows = rows;
+  const labels = rows.map(r => new Date(r.timestamp_utc).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+  const grill = rows.map(r => Number(r.grill_temp) || null);
+  const setT = rows.map(r => Number(r.set_temp) || null);
+  const probe = rows.map(r => Number(r.probe_temp) || null);
+
+  const validG = grill.filter(v => v !== null);
+  const validP = probe.filter(v => v !== null);
+  const avgG = validG.length ? (validG.reduce((a,b)=>a+b,0)/validG.length).toFixed(0) + "°F" : "—";
+  const maxP = validP.length ? Math.max(...validP) + "°F" : "—";
+  const lowA = rows.map(r => Number(r.ambient_temp_f)).filter(v => !isNaN(v) && v > 0);
+  const ambStr = lowA.length ? `${Math.min(...lowA).toFixed(0)}°F` : "—";
+
+  document.getElementById("stats").innerHTML = `
+    <div class="stat"><div class="label">Readings Logged</div><div class="val">${rows.length}</div></div>
+    <div class="stat"><div class="label">Avg Grill Temp</div><div class="val">${avgG}</div></div>
+    <div class="stat"><div class="label">Peak Probe Temp</div><div class="val">${maxP}</div></div>
+    <div class="stat"><div class="label">Outdoor Ambient</div><div class="val">${ambStr}</div></div>
+  `;
+
+  if (chart) chart.destroy();
+  chart = new Chart(document.getElementById("tempChart"), {
+    type: "line",
+    data: {
+      labels,
+      datasets: [
+        { label: "Grill °F", data: grill, borderColor: "#e06d24", tension: 0.25 },
+        { label: "Set °F", data: setT, borderColor: "#888", borderDash: [5,5], tension: 0 },
+        { label: "Probe °F", data: probe, borderColor: "#4da3ff", tension: 0.25 }
+      ]
+    },
+    options: { responsive: true, scales: { y: { beginAtZero: false } } }
+  });
+
+  document.getElementById("rawBody").innerHTML = rows.slice().reverse().map(r => `
+    <tr>
+      <td>${new Date(r.timestamp_utc).toLocaleTimeString()}</td>
+      <td>${r.grill_temp || ""}</td>
+      <td>${r.set_temp || ""}</td>
+      <td>${r.probe_temp || ""}</td>
+      <td>${r.pellet_level || ""}</td>
+      <td>${r.ambient_temp_f || ""}</td>
+      <td>${r.wind_mph || ""}</td>
+    </tr>
+  `).join("");
+}
+
+function loadMeta() {
+  const m = JSON.parse(localStorage.getItem("meta:" + currentDate) || "{}");
+  document.getElementById("mMeat").value = m.meat || "";
+  document.getElementById("mWeight").value = m.weight || "";
+  document.getElementById("mWood").value = m.wood || "";
+  document.getElementById("mWrap").value = m.wrap || "";
+  document.getElementById("mRest").value = m.rest || "";
+  document.getElementById("mNotes").value = m.notes || "";
+}
+
+function saveMeta() {
+  const m = {
+    meat: document.getElementById("mMeat").value,
+    weight: document.getElementById("mWeight").value,
+    wood: document.getElementById("mWood").value,
+    wrap: document.getElementById("mWrap").value,
+    rest: document.getElementById("mRest").value,
+    notes: document.getElementById("mNotes").value
+  };
+  localStorage.setItem("meta:" + currentDate, JSON.stringify(m));
+  document.getElementById("saveStatus").textContent = "Saved offline";
+  setTimeout(() => document.getElementById("saveStatus").textContent = "", 2500);
+}
+
+function exportRawCSV() {
+  const text = localStorage.getItem("csv:" + currentDate);
+  if (!text) return;
+  const blob = new Blob([text], { type: "text/csv" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `${currentDate || "traeger-log"}.csv`;
+  a.click();
+}
+
+init();
+</script>
+</body>
+</html>
