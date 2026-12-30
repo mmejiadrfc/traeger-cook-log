@@ -1,0 +1,9 @@
+{
+  "name": "Traeger Timberline Cook Log",
+  "short_name": "Cook Log",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#141413",
+  "theme_color": "#c85a17",
+  "icons": []
+}
