@@ -1,0 +1,40 @@
+name: Poll Traeger Telemetry
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/5 * * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Traeger poller
+        env:
+          TRAEGER_EMAIL: ${{ secrets.TRAEGER_EMAIL }}
+          TRAEGER_PASSWORD: ${{ secrets.TRAEGER_PASSWORD }}
+          WEATHER_LAT: ${{ secrets.WEATHER_LAT }}
+          WEATHER_LON: ${{ secrets.WEATHER_LON }}
+        run: python poll_traeger.py
+
+      - name: Commit & push new logs
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add logs/
+          git diff --cached --quiet || git commit -m "chore: append Traeger telemetry"
+          git push
