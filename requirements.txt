@@ -1,0 +1,2 @@
+pytraeger==0.5
+requests
