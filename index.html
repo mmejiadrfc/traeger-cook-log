@@ -52,7 +52,7 @@
     </div>
 
     <div class="card">
-      <h3 style="margin-top:0;">Cook Details (Saved Locally on This Device)</h3>
+      <h3 style="margin-top:0;">Cook Details (Local Offline + Multi-Device GitHub Sync)</h3>
       <div class="meta-grid">
         <label>Meat / Cut <input id="mMeat" placeholder="e.g., Beef Brisket Point" /></label>
         <label>Weight (lbs) <input id="mWeight" placeholder="e.g., 4.68" /></label>
@@ -64,8 +64,19 @@
         Rub, Binder & Post-Cook Notes
         <textarea id="mNotes" rows="3" placeholder="Probe tenderness, bark notes, tweaks for next time..."></textarea>
       </label>
+
+      <div class="meta-grid" style="margin-top:12px;">
+        <label>GitHub Owner <input id="ghOwner" placeholder="e.g., mmejiadrfc" /></label>
+        <label>GitHub Repo <input id="ghRepo" placeholder="e.g., traeger-cook-log" /></label>
+        <label>Fine-Grained Token (for saving to GitHub)
+          <input id="ghToken" type="password" placeholder="github_pat_... (stored locally)" />
+        </label>
+      </div>
+
       <div class="row" style="margin-top:10px;">
-        <button onclick="saveMeta()">Save Notes</button>
+        <button onclick="saveLocalOnly()">Save Local</button>
+        <button onclick="saveAndSyncGitHub()">Save & Sync to GitHub</button>
+        <button class="secondary" onclick="pullMetaFromGitHub(true)">Pull Notes from GitHub</button>
         <span id="saveStatus" class="muted"></span>
       </div>
     </div>
@@ -93,6 +104,38 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("./sw.js").catch(() => {});
 }
 
+function inferRepoDefaults() {
+  const parts = window.location.pathname.split("/").filter(Boolean);
+  const hostOwner = window.location.hostname.endsWith(".github.io")
+    ? window.location.hostname.split(".")[0]
+    : "";
+  const defaultOwner = localStorage.getItem("gh:owner") || hostOwner || "mmejiadrfc";
+  const defaultRepo = localStorage.getItem("gh:repo") || parts[0] || "traeger-cook-log";
+  const defaultToken = localStorage.getItem("gh:token") || "";
+
+  document.getElementById("ghOwner").value = defaultOwner;
+  document.getElementById("ghRepo").value = defaultRepo;
+  document.getElementById("ghToken").value = defaultToken;
+
+  ["ghOwner", "ghRepo", "ghToken"].forEach(id => {
+    document.getElementById(id).addEventListener("change", () => {
+      localStorage.setItem("gh:owner", document.getElementById("ghOwner").value.trim());
+      localStorage.setItem("gh:repo", document.getElementById("ghRepo").value.trim());
+      localStorage.setItem("gh:token", document.getElementById("ghToken").value.trim());
+    });
+  });
+}
+
+function getGHConfig() {
+  const owner = document.getElementById("ghOwner").value.trim();
+  const repo = document.getElementById("ghRepo").value.trim();
+  const token = document.getElementById("ghToken").value.trim();
+  localStorage.setItem("gh:owner", owner);
+  localStorage.setItem("gh:repo", repo);
+  localStorage.setItem("gh:token", token);
+  return { owner, repo, token };
+}
+
 function parseCSV(text) {
   const lines = text.trim().split(/\r?\n/);
   if (lines.length < 2) return [];
@@ -106,6 +149,7 @@ function parseCSV(text) {
 }
 
 async function init() {
+  inferRepoDefaults();
   const sel = document.getElementById("logSelect");
   sel.innerHTML = "";
   let dates = [];
@@ -147,7 +191,8 @@ async function loadSelectedLog() {
   } catch {}
   if (!text) text = localStorage.getItem("csv:" + date) || "";
   if (text) renderData(parseCSV(text));
-  loadMeta();
+  loadMetaLocal();
+  pullMetaFromGitHub(false);
 }
 
 function handleUpload(e) {
@@ -159,7 +204,7 @@ function handleUpload(e) {
     currentDate = name;
     localStorage.setItem("csv:" + name, reader.result);
     renderData(parseCSV(reader.result));
-    loadMeta();
+    loadMetaLocal();
   };
   reader.readAsText(file);
 }
@@ -212,8 +257,20 @@ function renderData(rows) {
   `).join("");
 }
 
-function loadMeta() {
-  const m = JSON.parse(localStorage.getItem("meta:" + currentDate) || "{}");
+function collectMetaForm() {
+  return {
+    date: currentDate,
+    meat: document.getElementById("mMeat").value,
+    weight: document.getElementById("mWeight").value,
+    wood: document.getElementById("mWood").value,
+    wrap: document.getElementById("mWrap").value,
+    rest: document.getElementById("mRest").value,
+    notes: document.getElementById("mNotes").value,
+    updated_at: new Date().toISOString()
+  };
+}
+
+function applyMetaToForm(m) {
   document.getElementById("mMeat").value = m.meat || "";
   document.getElementById("mWeight").value = m.weight || "";
   document.getElementById("mWood").value = m.wood || "";
@@ -222,18 +279,107 @@ function loadMeta() {
   document.getElementById("mNotes").value = m.notes || "";
 }
 
-function saveMeta() {
-  const m = {
-    meat: document.getElementById("mMeat").value,
-    weight: document.getElementById("mWeight").value,
-    wood: document.getElementById("mWood").value,
-    wrap: document.getElementById("mWrap").value,
-    rest: document.getElementById("mRest").value,
-    notes: document.getElementById("mNotes").value
-  };
+function loadMetaLocal() {
+  const m = JSON.parse(localStorage.getItem("meta:" + currentDate) || "{}");
+  applyMetaToForm(m);
+}
+
+function setStatus(msg) {
+  const el = document.getElementById("saveStatus");
+  el.textContent = msg;
+  setTimeout(() => { if (el.textContent === msg) el.textContent = ""; }, 4000);
+}
+
+function saveLocalOnly() {
+  if (!currentDate || currentDate === "demo") {
+    setStatus("Select a cook date first");
+    return;
+  }
+  const m = collectMetaForm();
   localStorage.setItem("meta:" + currentDate, JSON.stringify(m));
-  document.getElementById("saveStatus").textContent = "Saved offline";
-  setTimeout(() => document.getElementById("saveStatus").textContent = "", 2500);
+  setStatus("Saved locally (offline)");
+}
+
+async function pullMetaFromGitHub(showFeedback) {
+  if (!currentDate || currentDate === "demo") return;
+  const { owner, repo, token } = getGHConfig();
+  if (!owner || !repo) return;
+
+  const path = `logs/meta/${currentDate}.json`;
+  const url = `https://api.github.com/repos/${owner}/${repo}/contents/${path}?ref=main`;
+  const headers = { "Accept": "application/vnd.github+json" };
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+
+  try {
+    const res = await fetch(url, { headers, cache: "no-store" });
+    if (!res.ok) {
+      if (showFeedback) setStatus(res.status === 404 ? "No GitHub notes file yet for this date" : `Pull failed (${res.status})`);
+      return;
+    }
+    const data = await res.json();
+    const decoded = JSON.parse(atob(data.content.replace(/\n/g, "")));
+    localStorage.setItem("meta:" + currentDate, JSON.stringify(decoded));
+    applyMetaToForm(decoded);
+    if (showFeedback) setStatus("Loaded notes from GitHub");
+  } catch {
+    if (showFeedback) setStatus("Offline — showing local notes");
+  }
+}
+
+async function saveAndSyncGitHub() {
+  if (!currentDate || currentDate === "demo") {
+    setStatus("Select a cook date first");
+    return;
+  }
+  const m = collectMetaForm();
+  localStorage.setItem("meta:" + currentDate, JSON.stringify(m));
+
+  const { owner, repo, token } = getGHConfig();
+  if (!token) {
+    setStatus("Saved locally; add a GitHub token to sync across devices");
+    return;
+  }
+
+  const path = `logs/meta/${currentDate}.json`;
+  const apiUrl = `https://api.github.com/repos/${owner}/${repo}/contents/${path}`;
+  const headers = {
+    "Accept": "application/vnd.github+json",
+    "Authorization": `Bearer ${token}`,
+    "Content-Type": "application/json"
+  };
+
+  setStatus("Syncing to GitHub...");
+  try {
+    let sha = undefined;
+    const existingRes = await fetch(`${apiUrl}?ref=main`, { headers, cache: "no-store" });
+    if (existingRes.ok) {
+      const existingData = await existingRes.json();
+      sha = existingData.sha;
+    }
+
+    const jsonStr = JSON.stringify(m, null, 2);
+    const base64Content = btoa(unescape(encodeURIComponent(jsonStr)));
+    const body = {
+      message: `chore: sync cook notes for ${currentDate}`,
+      content: base64Content,
+      branch: "main",
+      ...(sha ? { sha } : {})
+    };
+
+    const putRes = await fetch(apiUrl, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify(body)
+    });
+
+    if (!putRes.ok) {
+      setStatus(`Saved locally, but GitHub sync failed (${putRes.status})`);
+      return;
+    }
+    setStatus("Saved locally & synced to GitHub ✓");
+  } catch {
+    setStatus("Saved locally (offline — sync when back online)");
+  }
 }
 
 function exportRawCSV() {
